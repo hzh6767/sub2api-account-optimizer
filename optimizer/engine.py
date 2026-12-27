@@ -112,6 +112,7 @@ class OptimizerEngine:
     def run(self, *, dry_run: bool) -> dict[str, Any]:
         started_monotonic = time.monotonic()
         now = self.now()
+        state = self.store.load_state(strict=not dry_run)
         snapshot = self.database.snapshot(read_only=True)
         advanced_scheduler_enabled = (
             str(
@@ -126,7 +127,6 @@ class OptimizerEngine:
                 "formal optimizer apply requires the advanced scheduler setting "
                 "openai_advanced_scheduler_enabled=true"
             )
-        state = self.store.load_state()
         state.setdefault("version", 1)
         state.setdefault("accounts", {})
         state.setdefault("probe_history", [])
@@ -364,11 +364,12 @@ class OptimizerEngine:
             "warnings": sorted(set(warnings)),
         }
 
-        self.store.write_latest(report)
-        self.store.append_history(report)
         if not dry_run:
             state["updated_at"] = now.isoformat()
             self.store.write_state(state)
+        self.store.append_history(report)
+        # Health checks observe only rounds whose state and audit writes succeeded.
+        self.store.write_latest(report)
         return dataclass_dict(report)
 
     def _probe_samples(self, state: dict[str, Any], now: datetime) -> list[Sample]:

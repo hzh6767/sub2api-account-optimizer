@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .api import AdminAPI
-from .config import Config
+from .config import Config, ConfigError
 from .database import Database
 from .domain import RoundTimeoutError
 from .engine import (
@@ -23,7 +23,7 @@ from .engine import (
 from .errors import RedactedError, redacted_errors
 from .health import dependency_health
 from .mutations import MutationExecutor
-from .storage import JsonStore, sanitize
+from .storage import JsonStore, StateCorruptedError, read_json, sanitize
 
 
 @contextmanager
@@ -129,9 +129,10 @@ def _summary(report: dict[str, object]) -> dict[str, object]:
 
 def _load_json(path: Path) -> dict[str, object]:
     try:
-        with path.open("r", encoding="utf-8") as handle:
-            value = json.load(handle)
-    except (OSError, json.JSONDecodeError) as exc:
+        value = read_json(path)
+    except RoundTimeoutError:
+        raise
+    except (OSError, ValueError, RecursionError) as exc:
         raise RedactedError(type(exc).__name__) from None
     if not isinstance(value, dict):
         raise TypeError(f"expected JSON object in {path}")
@@ -143,16 +144,32 @@ def _status(store: JsonStore) -> int:
     if not path.exists():
         print(json.dumps({"status": "no-report"}))
         return 1
-    print(json.dumps(_load_json(path), ensure_ascii=True, indent=2, sort_keys=True))
+    try:
+        report = sanitize(_load_json(path))
+    except (RedactedError, TypeError, RecursionError):
+        print(json.dumps({"status": "invalid-report"}))
+        return 1
+    print(json.dumps(report, ensure_ascii=True, indent=2, sort_keys=True))
     return 0
 
 
-def _healthcheck(store: JsonStore) -> int:
-    path = store.logs_dir / "latest.json"
-    if not path.exists():
+def _healthcheck(store: JsonStore, *, max_age_seconds: int = 1800) -> int:
+    """Evaluate the report timestamp so touching a stale file cannot revive it."""
+    try:
+        report = _load_json(store.logs_dir / "latest.json")
+        if (
+            type(report.get("schema_version")) is not int
+            or report["schema_version"] != 1
+            or report.get("mode") not in ("apply", "dry-run")
+        ):
+            return 1
+        generated_at = datetime.fromisoformat(report["generated_at"])
+        if generated_at.tzinfo is None:
+            return 1
+        age = (datetime.now(timezone.utc) - generated_at).total_seconds()
+    except (KeyError, ValueError, TypeError, OverflowError, RedactedError):
         return 1
-    age = datetime.now(timezone.utc).timestamp() - path.stat().st_mtime
-    return 0 if age <= 30 * 60 else 1
+    return 0 if -60 <= age <= max_age_seconds else 1
 
 
 def _rollback(config: Config, store: JsonStore, api: AdminAPI) -> int:
@@ -164,11 +181,9 @@ def _rollback(config: Config, store: JsonStore, api: AdminAPI) -> int:
         print("rollback blocked: activation baseline is missing", file=sys.stderr)
         return 2
     baseline = _load_json(path)
-    owned_account_ids = rollback_owned_account_ids(store.load_state())
+    owned_account_ids = rollback_owned_account_ids(store.load_state(strict=True))
     results = MutationExecutor(api, apply_enabled=True).execute(
-        scheduling_rollback_mutations(
-            baseline, owned_account_ids=owned_account_ids
-        ),
+        scheduling_rollback_mutations(baseline, owned_account_ids=owned_account_ids),
         dry_run=False,
     )
     print(json.dumps(sanitize(results), ensure_ascii=True, indent=2, sort_keys=True))
@@ -238,19 +253,65 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run a light cycle every configured interval",
     )
+    modes.add_argument(
+        "--check-config",
+        action="store_true",
+        help="validate local settings without connecting",
+    )
     modes.add_argument("--healthcheck", action="store_true", help=argparse.SUPPRESS)
     return result
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
-    config = Config.from_env()
-    engine, store, api = _build_runtime(config)
-    if args.status:
-        return _status(store)
-    if args.healthcheck:
-        return _healthcheck(store)
+    try:
+        config = Config.from_env()
+    except ConfigError as exc:
+        print(
+            json.dumps({"status": "invalid-config", "error": str(exc)}), file=sys.stderr
+        )
+        return 2
+    if args.check_config:
+        print(
+            json.dumps(
+                {
+                    "status": "valid-config",
+                    "group_count": len(config.group_ids),
+                    "apply_enabled": config.apply_enabled,
+                    "active_probes_enabled": config.active_probes_enabled,
+                    "targeted_test_safe": config.targeted_test_safe,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+    try:
+        return _run_command(config, args)
+    except StateCorruptedError as exc:
+        print(
+            json.dumps(
+                {"status": "invalid-state", "file": exc.name, "reason": exc.reason}
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    except (RedactedError, RoundTimeoutError) as exc:
+        kind = exc.error_type if isinstance(exc, RedactedError) else type(exc).__name__
+        print(json.dumps({"status": "error", "error_type": kind}), file=sys.stderr)
+        return 1
 
+
+def _run_command(config: Config, args: argparse.Namespace) -> int:
+    if args.status or args.healthcheck:
+        store = JsonStore(config.root, create=False)
+        if args.status:
+            return _status(store)
+        max_age = max(
+            1800, 2 * config.loop_interval_seconds + config.round_timeout_seconds
+        )
+        return _healthcheck(store, max_age_seconds=max_age)
+
+    engine, store, api = _build_runtime(config)
     with single_instance(store.state_dir / "optimizer.lock"):
         if args.dry_run:
             with round_timeout(config.round_timeout_seconds):
